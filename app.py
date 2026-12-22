@@ -1,420 +1,157 @@
-"""
-Loan Approval Predictor - Flask app for Render.
-
-Expects `decision_tree.pkl` in the same folder as this file.
-Run locally:   python app.py
-On Render:     gunicorn app:app
-"""
 import os
-import pickle
+from pathlib import Path
 
+import joblib
 import pandas as pd
-from flask import Flask, jsonify, render_template_string, request
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "decision_tree.pkl")
-
-with open(MODEL_PATH, "rb") as f:
-    model = pickle.load(f)
-
-FEATURE_ORDER = list(model.feature_names_in_)
-
-# ---------------------------------------------------------------------------
-# Category -> integer codes the model was trained on (alphabetical label
-# encoding, which matches the model's behaviour). If you trained with a
-# different encoding, change the numbers here and nothing else.
-# ---------------------------------------------------------------------------
-CATEGORIES = {
-    "person_gender": {"Female": 0, "Male": 1},
-    "person_education": {
-        "Associate": 0,
-        "Bachelor": 1,
-        "Doctorate": 2,
-        "High School": 3,
-        "Master": 4,
-    },
-    "person_home_ownership": {"Mortgage": 0, "Other": 1, "Own": 2, "Rent": 3},
-    "loan_intent": {
-        "Debt Consolidation": 0,
-        "Education": 1,
-        "Home Improvement": 2,
-        "Medical": 3,
-        "Personal": 4,
-        "Venture": 5,
-    },
-    "previous_loan_defaults_on_file": {"No": 0, "Yes": 1},
-}
-
-# (min, max) for numeric inputs
-NUMERIC_RULES = {
-    "person_age": (18, 100),
-    "person_income": (1, 10_000_000),
-    "person_emp_exp": (0, 80),
-    "loan_amnt": (1, 10_000_000),
-    "loan_int_rate": (0, 40),
-    "cb_person_cred_hist_length": (0, 80),
-    "credit_score": (300, 850),
-}
+from flask import Flask, render_template_string, request
 
 app = Flask(__name__)
+model = joblib.load(Path(__file__).parent / "decision_tree.pkl")
 
+# Label-encoded in alphabetical order (option position = encoded value).
+# Change these lists if your training notebook encoded them differently.
+CHOICES = {
+    "person_gender": ["female", "male"],
+    "person_education": ["Associate", "Bachelor", "Doctorate", "High School", "Master"],
+    "person_home_ownership": ["MORTGAGE", "OTHER", "OWN", "RENT"],
+    "loan_intent": ["DEBTCONSOLIDATION", "EDUCATION", "HOMEIMPROVEMENT", "MEDICAL", "PERSONAL", "VENTURE"],
+    "previous_loan_defaults_on_file": ["No", "Yes"],
+}
+NUMBERS = {  # name: (min, max, step, example)
+    "person_age": (18, 100, 1, 28),
+    "person_income": (1000, 10000000, 1, 60000),
+    "person_emp_exp": (0, 70, 1, 4),
+    "loan_amnt": (500, 100000, 1, 8000),
+    "loan_int_rate": (1, 40, 0.01, 11),
+    "cb_person_cred_hist_length": (0, 60, 1, 5),
+    "credit_score": (300, 850, 1, 650),
+}
+TITLES = {
+    "person_age": "Age",
+    "person_gender": "Gender",
+    "person_education": "Education",
+    "person_income": "Annual income",
+    "person_emp_exp": "Work experience (years)",
+    "person_home_ownership": "Home ownership",
+    "loan_amnt": "Loan amount",
+    "loan_intent": "Loan purpose",
+    "loan_int_rate": "Interest rate (%)",
+    "cb_person_cred_hist_length": "Credit history (years)",
+    "credit_score": "Credit score",
+    "previous_loan_defaults_on_file": "Previous loan default",
+}
+FEATURES = list(model.feature_names_in_)
+# loan_percent_income is calculated, so it is not asked in the form.
+FIELDS = [f for f in FEATURES if f != "loan_percent_income"]
 
-def build_features(data):
-    """Validate raw form/JSON data and return a one-row DataFrame."""
-    row = {}
-
-    for name, (lo, hi) in NUMERIC_RULES.items():
-        raw = data.get(name)
-        if raw in (None, ""):
-            raise ValueError(f"'{name}' is required.")
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            raise ValueError(f"'{name}' must be a number.")
-        if not lo <= value <= hi:
-            raise ValueError(f"'{name}' must be between {lo} and {hi}.")
-        row[name] = value
-
-    for name, options in CATEGORIES.items():
-        raw = data.get(name)
-        if raw not in options:
-            raise ValueError(f"'{name}' must be one of: {', '.join(options)}.")
-        row[name] = options[raw]
-
-    # Derived field: loan amount as a share of income
-    row["loan_percent_income"] = round(row["loan_amnt"] / row["person_income"], 2)
-
-    return pd.DataFrame([row])[FEATURE_ORDER], row["loan_percent_income"]
-
-
-PAGE = """
-<!DOCTYPE html>
+PAGE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Loan Approval Predictor</title>
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-  :root {
-    --bg: #f3f5fb;
-    --card: #ffffff;
-    --text: #1c2237;
-    --muted: #6b7491;
-    --border: #dde2f0;
-    --primary: #4f46e5;
-    --primary-dark: #4338ca;
-    --ok: #12805c;
-    --ok-bg: #e6f6ef;
-    --bad: #b42318;
-    --bad-bg: #fdeceb;
-    --shadow: 0 10px 30px rgba(31, 41, 90, .08);
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0f1220;
-      --card: #181c30;
-      --text: #e8ebf7;
-      --muted: #93a0c4;
-      --border: #2b3150;
-      --primary: #7c83ff;
-      --primary-dark: #6a71f0;
-      --ok: #4ade9c;
-      --ok-bg: #11302a;
-      --bad: #ff8a80;
-      --bad-bg: #3a1a1c;
-      --shadow: 0 10px 30px rgba(0, 0, 0, .35);
-    }
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    line-height: 1.5;
-  }
-  header {
-    background: linear-gradient(135deg, #4f46e5, #7c3aed);
-    color: #fff;
-    padding: 44px 20px 90px;
-    text-align: center;
-  }
-  header h1 { margin: 0 0 6px; font-size: clamp(1.6rem, 4vw, 2.2rem); }
-  header p { margin: 0; opacity: .9; }
-  main { max-width: 860px; margin: -60px auto 40px; padding: 0 16px; }
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    box-shadow: var(--shadow);
-    padding: 28px;
-  }
-  fieldset { border: 0; margin: 0 0 26px; padding: 0; }
-  legend {
-    font-weight: 700;
-    font-size: 1.02rem;
-    padding: 0 0 12px;
-    width: 100%;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 16px;
-  }
-  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px 20px; }
-  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } .card { padding: 20px; } }
-  label { display: block; font-size: .85rem; font-weight: 600; margin-bottom: 6px; }
-  .hint { font-weight: 400; color: var(--muted); }
-  input, select {
-    width: 100%;
-    padding: 11px 12px;
-    font-size: .95rem;
-    color: var(--text);
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    outline: none;
-    transition: border-color .15s, box-shadow .15s;
-  }
-  input:focus, select:focus {
-    border-color: var(--primary);
-    box-shadow: 0 0 0 3px rgba(124, 131, 255, .25);
-  }
-  .derived {
-    background: var(--bg);
-    border: 1px dashed var(--border);
-    border-radius: 10px;
-    padding: 11px 12px;
-    font-size: .95rem;
-    color: var(--muted);
-  }
-  button {
-    width: 100%;
-    padding: 14px;
-    font-size: 1rem;
-    font-weight: 700;
-    color: #fff;
-    background: var(--primary);
-    border: 0;
-    border-radius: 12px;
-    cursor: pointer;
-    transition: background .15s, transform .05s;
-  }
-  button:hover { background: var(--primary-dark); }
-  button:active { transform: scale(.99); }
-  button:disabled { opacity: .6; cursor: wait; }
-  #result { margin-top: 24px; display: none; }
-  .result-box {
-    border-radius: 14px;
-    padding: 22px;
-    text-align: center;
-    border: 1px solid transparent;
-  }
-  .result-box.ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
-  .result-box.bad { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
-  .result-box h2 { margin: 0 0 4px; font-size: 1.5rem; }
-  .result-box p { margin: 0; color: var(--text); opacity: .85; }
-  .error { background: var(--bad-bg); color: var(--bad); border: 1px solid var(--bad); border-radius: 12px; padding: 14px; }
-  .bar { height: 10px; background: rgba(128,128,128,.25); border-radius: 99px; margin: 14px auto 6px; max-width: 360px; overflow: hidden; }
-  .bar span { display: block; height: 100%; background: currentColor; border-radius: 99px; }
-  footer { text-align: center; color: var(--muted); font-size: .8rem; padding: 0 16px 30px; }
+*{box-sizing:border-box}
+body{margin:0;background:#e9f0f3;color:#102a43;font:15px/1.5 Sora,system-ui,sans-serif}
+header{background:#0b3c49;color:#fff;padding:40px 20px 90px}
+.wrap{max-width:980px;margin:auto}
+h1{margin:0 0 6px;font-size:clamp(26px,5vw,40px)}
+header p{margin:0;color:#b8dbd9}
+main{display:grid;grid-template-columns:1.6fr 1fr;gap:20px;margin-top:-55px;padding:0 20px 30px}
+section{background:#fff;border-radius:14px;padding:26px;box-shadow:0 12px 30px #0b3c491a}
+h2{margin:0 0 18px;font-size:19px}
+form{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+label{font-weight:600;font-size:13px}
+input,select{display:block;width:100%;margin-top:6px;padding:11px;border:1px solid #bccdd6;border-radius:8px;font:inherit;background:#f8fbfc;color:inherit}
+:focus-visible{outline:3px solid #f2a541;outline-offset:1px}
+button{grid-column:1/-1;padding:14px;border:0;border-radius:8px;background:#0f766e;color:#fff;font:600 16px Sora,sans-serif;cursor:pointer}
+button:hover{background:#0b5f59}
+.verdict{font-size:30px;font-weight:700;margin:0 0 20px;color:#0f766e}
+.bar{height:10px;background:#e3ecef;border-radius:9px;margin:5px 0 14px;overflow:hidden}
+.bar i{display:block;height:100%;background:#0f766e}
+.row{display:flex;justify-content:space-between}
+.note{font-size:12px;color:#52677a;border-top:1px solid #d9e4e9;padding-top:12px}
+.error{color:#a61b1b}
+@media(max-width:720px){main{grid-template-columns:1fr}form{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
-<header>
-  <h1>Loan Approval Predictor</h1>
-  <p>Fill in the applicant details to get an instant decision from a Decision Tree model.</p>
-</header>
-
-<main>
-  <div class="card">
-    <form id="loan-form" novalidate>
-
-      <fieldset>
-        <legend>Applicant</legend>
-        <div class="grid">
-          <div>
-            <label for="person_age">Age <span class="hint">(years)</span></label>
-            <input type="number" id="person_age" name="person_age" min="18" max="100" value="30" required>
-          </div>
-          <div>
-            <label for="person_gender">Gender</label>
-            <select id="person_gender" name="person_gender">
-              {% for opt in categories.person_gender %}<option>{{ opt }}</option>{% endfor %}
-            </select>
-          </div>
-          <div>
-            <label for="person_education">Education</label>
-            <select id="person_education" name="person_education">
-              {% for opt in categories.person_education %}<option {{ 'selected' if opt == 'Bachelor' }}>{{ opt }}</option>{% endfor %}
-            </select>
-          </div>
-          <div>
-            <label for="person_home_ownership">Home ownership</label>
-            <select id="person_home_ownership" name="person_home_ownership">
-              {% for opt in categories.person_home_ownership %}<option {{ 'selected' if opt == 'Rent' }}>{{ opt }}</option>{% endfor %}
-            </select>
-          </div>
-        </div>
-      </fieldset>
-
-      <fieldset>
-        <legend>Income &amp; Employment</legend>
-        <div class="grid">
-          <div>
-            <label for="person_income">Annual income <span class="hint">(amount)</span></label>
-            <input type="number" id="person_income" name="person_income" min="1" step="any" value="60000" required>
-          </div>
-          <div>
-            <label for="person_emp_exp">Work experience <span class="hint">(years)</span></label>
-            <input type="number" id="person_emp_exp" name="person_emp_exp" min="0" max="80" value="5" required>
-          </div>
-        </div>
-      </fieldset>
-
-      <fieldset>
-        <legend>Loan Details</legend>
-        <div class="grid">
-          <div>
-            <label for="loan_amnt">Loan amount</label>
-            <input type="number" id="loan_amnt" name="loan_amnt" min="1" step="any" value="10000" required>
-          </div>
-          <div>
-            <label for="loan_intent">Loan purpose</label>
-            <select id="loan_intent" name="loan_intent">
-              {% for opt in categories.loan_intent %}<option {{ 'selected' if opt == 'Personal' }}>{{ opt }}</option>{% endfor %}
-            </select>
-          </div>
-          <div>
-            <label for="loan_int_rate">Interest rate <span class="hint">(%)</span></label>
-            <input type="number" id="loan_int_rate" name="loan_int_rate" min="0" max="40" step="0.01" value="10.5" required>
-          </div>
-          <div>
-            <label>Loan as % of income <span class="hint">(auto-calculated)</span></label>
-            <div class="derived" id="pct-income">0.17 (17%)</div>
-          </div>
-        </div>
-      </fieldset>
-
-      <fieldset>
-        <legend>Credit History</legend>
-        <div class="grid">
-          <div>
-            <label for="credit_score">Credit score <span class="hint">(300-850)</span></label>
-            <input type="number" id="credit_score" name="credit_score" min="300" max="850" value="650" required>
-          </div>
-          <div>
-            <label for="cb_person_cred_hist_length">Credit history length <span class="hint">(years)</span></label>
-            <input type="number" id="cb_person_cred_hist_length" name="cb_person_cred_hist_length" min="0" max="80" value="6" required>
-          </div>
-          <div>
-            <label for="previous_loan_defaults_on_file">Previous loan defaults on file?</label>
-            <select id="previous_loan_defaults_on_file" name="previous_loan_defaults_on_file">
-              {% for opt in categories.previous_loan_defaults_on_file %}<option>{{ opt }}</option>{% endfor %}
-            </select>
-          </div>
-        </div>
-      </fieldset>
-
-      <button type="submit" id="submit-btn">Check Loan Eligibility</button>
-    </form>
-
-    <div id="result" aria-live="polite"></div>
-  </div>
+<header><div class="wrap"><h1>Loan Approval Predictor</h1><p>Enter applicant and loan details to check the predicted decision.</p></div></header>
+<main class="wrap">
+<section>
+<h2>Application details</h2>
+<form method="post" action="/#result">
+{% for name in features %}
+<label>{{ titles[name] }}
+{% if name in choices %}
+<select name="{{ name }}" required>
+<option value="">Select</option>
+{% for c in choices[name] %}<option {% if values.get(name) == c %}selected{% endif %}>{{ c }}</option>{% endfor %}
+</select>
+{% else %}
+{% set n = numbers[name] %}
+<input type="number" name="{{ name }}" min="{{ n[0] }}" max="{{ n[1] }}" step="{{ n[2] }}" value="{{ values.get(name, n[3]) }}" required>
+{% endif %}
+</label>
+{% endfor %}
+<button>Check loan decision</button>
+</form>
+</section>
+<section id="result" aria-live="polite">
+<h2>Prediction</h2>
+{% if error %}<p class="error">{{ error }}</p>
+{% elif result %}
+<p class="verdict {{ 'error' if result == 'Rejected' }}">{{ result }}</p>
+<p>Loan amount is {{ share }}% of annual income.</p>
+{% else %}<p>Fill in the details and select Check loan decision.</p>{% endif %}
+<p class="note">For learning and demonstration only. This is not a real lending decision.</p>
+</section>
 </main>
-
-<footer>Predictions come from a machine-learning model and are for demonstration only, not financial advice.</footer>
-
-<script>
-  const form = document.getElementById("loan-form");
-  const btn = document.getElementById("submit-btn");
-  const resultEl = document.getElementById("result");
-  const pctEl = document.getElementById("pct-income");
-
-  function updatePct() {
-    const income = parseFloat(form.person_income.value);
-    const loan = parseFloat(form.loan_amnt.value);
-    if (income > 0 && loan >= 0) {
-      const r = Math.round((loan / income) * 100) / 100;
-      pctEl.textContent = r.toFixed(2) + " (" + Math.round(r * 100) + "%)";
-    } else {
-      pctEl.textContent = "-";
-    }
-  }
-  form.person_income.addEventListener("input", updatePct);
-  form.loan_amnt.addEventListener("input", updatePct);
-  updatePct();
-
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    btn.disabled = true;
-    btn.textContent = "Checking...";
-    try {
-      const res = await fetch("/predict", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(Object.fromEntries(new FormData(form).entries())),
-      });
-      const data = await res.json();
-      resultEl.style.display = "block";
-
-      if (!res.ok) {
-        resultEl.innerHTML = '<div class="error"></div>';
-        resultEl.firstChild.textContent = data.error || "Something went wrong.";
-        return;
-      }
-
-      const approved = data.approved;
-      const pct = (data.confidence * 100).toFixed(0);
-      resultEl.innerHTML =
-        '<div class="result-box ' + (approved ? "ok" : "bad") + '">' +
-        "<h2>" + (approved ? "Loan likely APPROVED" : "Loan likely REJECTED") + "</h2>" +
-        '<div class="bar"><span style="width:' + pct + '%"></span></div>' +
-        "<p>Model confidence: <strong>" + pct + "%</strong></p>" +
-        "</div>";
-      resultEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    } catch (err) {
-      resultEl.style.display = "block";
-      resultEl.innerHTML = '<div class="error">Could not reach the server. Please try again.</div>';
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Check Loan Eligibility";
-    }
-  });
-</script>
 </body>
-</html>
-"""
+</html>"""
 
 
-@app.route("/")
-def index():
-    return render_template_string(PAGE, categories=CATEGORIES)
+def parse(form):
+    row = {}
+    for name in FIELDS:
+        raw = form.get(name, "")
+        if name in CHOICES:
+            if raw not in CHOICES[name]:
+                raise ValueError(f"Choose a value for {TITLES[name]}.")
+            row[name] = CHOICES[name].index(raw)
+        else:
+            low, high = NUMBERS[name][:2]
+            try:
+                value = float(raw)
+            except ValueError:
+                raise ValueError(f"Enter a number for {TITLES[name]}.")
+            if not low <= value <= high:
+                raise ValueError(f"{TITLES[name]} must be between {low} and {high}.")
+            row[name] = value
+    row["loan_percent_income"] = round(row["loan_amnt"] / row["person_income"], 2)
+    return pd.DataFrame([row], columns=FEATURES)
 
 
-@app.route("/predict", methods=["POST"])
-def predict():
-    data = request.get_json(silent=True) or request.form.to_dict()
-    try:
-        features, _ = build_features(data)
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-
-    prediction = int(model.predict(features)[0])
-    proba = model.predict_proba(features)[0]
-    confidence = float(proba[list(model.classes_).index(prediction)])
-
-    return jsonify(
-        {
-            "approved": prediction == 1,
-            "prediction": prediction,
-            "confidence": confidence,
-        }
-    )
+@app.route("/", methods=["GET", "POST"])
+def home():
+    result = error = share = None
+    if request.method == "POST":
+        try:
+            data = parse(request.form)
+            result = "Approved" if model.predict(data)[0] == 1 else "Rejected"
+            share = round(data["loan_percent_income"].iloc[0] * 100)
+        except ValueError as e:
+            error = str(e)
+    return render_template_string(PAGE, features=FIELDS, titles=TITLES, choices=CHOICES,
+                                  numbers=NUMBERS, values=request.form, result=result,
+                                  share=share, error=error)
 
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok"})
+    return {"status": "ok"}
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
